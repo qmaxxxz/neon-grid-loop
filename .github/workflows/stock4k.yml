@@ -1,0 +1,27 @@
+name: stock4k
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - stock4k.py
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: pip install pillow
+      - run: python stock4k.py
+        env:
+          VARIANT: ${{ matrix.variant }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stock-v${{ matrix.variant }}
+          path: out/stock_v${{ matrix.variant }}.mp4
