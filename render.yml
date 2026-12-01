@@ -1,0 +1,21 @@
+name: render
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - render.py
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg fonts-dejavu-core
+      - run: pip install pillow
+      - run: python render.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: video
+          path: out/video.mp4
