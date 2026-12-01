@@ -212,24 +212,141 @@ def render_frame(bg, scene, t):
     return frame
 
 
+def make_audio(path, starts, total):
+    import array, random, wave
+    sr = 44100
+    n = int(total * sr)
+    buf = [0.0] * n
+    beat = 60 / 100
+    bar = beat * 4
+    chords = [(220.00, 261.63, 329.63), (174.61, 220.00, 261.63),
+              (261.63, 329.63, 392.00), (196.00, 246.94, 293.66)]
+    bass = [110.0, 87.31, 130.81, 98.0]
+    tp = 2 * math.pi
+    for b in range(int(total / bar) + 1):
+        i0 = int(b * bar * sr)
+        ch, bs = chords[b % 4], bass[b % 4]
+        for k in range(int(bar * sr)):
+            i = i0 + k
+            if i >= n:
+                break
+            t = k / sr
+            env = min(1.0, t / 0.4) * min(1.0, (bar - t) / 0.4)
+            v = sum(math.sin(tp * f * t) for f in ch) * 0.05
+            v += 0.12 * math.sin(tp * bs * t)
+            buf[i] += v * env
+        for bt in (0, 2):
+            j0 = i0 + int(bt * beat * sr)
+            for k in range(int(0.25 * sr)):
+                if j0 + k >= n:
+                    break
+                t = k / sr
+                ph = tp * (50 * t + 90 * (1 - math.exp(-30 * t)) / 30)
+                buf[j0 + k] += 0.32 * math.sin(ph) * math.exp(-t * 14)
+        for h in range(8):
+            if h % 2 == 0:
+                continue
+            j0 = i0 + int(h * beat / 2 * sr)
+            for k in range(int(0.05 * sr)):
+                if j0 + k >= n:
+                    break
+                buf[j0 + k] += random.uniform(-1, 1) * math.exp(-k / sr * 60) * 0.035
+    for s0 in starts:
+        j0 = int(s0 * sr)
+        for k in range(int(0.15 * sr)):
+            if j0 + k >= n:
+                break
+            t = k / sr
+            buf[j0 + k] += 0.22 * math.sin(tp * (500 + 700 * t / 0.15) * t) * math.exp(-t * 20)
+    out = array.array("h")
+    for i, v in enumerate(buf):
+        t = i / sr
+        g = min(1.0, t / 0.5, (total - t) / 1.0)
+        v = max(-1.0, min(1.0, v * g))
+        out.append(int(v * 30000))
+    with wave.open(path, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        w.writeframes(out.tobytes())
+
+
+MUSIC = False
+VOICE = "en-US-AndrewNeural"
+
+
+def probe(path):
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
+                       capture_output=True, text=True, check=True)
+    return float(r.stdout.strip())
+
+
+def tts(text, base):
+    mp3 = base + ".mp3"
+    try:
+        subprocess.run(["edge-tts", "--voice", VOICE, "--rate=-5%", "--text", text, "--write-media", mp3],
+                       check=True, timeout=90)
+        if os.path.exists(mp3) and os.path.getsize(mp3) > 1000:
+            return mp3
+    except Exception as e:
+        print("edge-tts failed, using espeak-ng:", e)
+    wav = base + ".wav"
+    subprocess.run(["espeak-ng", "-v", "en-us", "-s", "150", "-w", wav, text], check=True)
+    return wav
+
+
+def build_voice(starts, files, total, out):
+    cmd = ["ffmpeg", "-y", "-loglevel", "error"]
+    for f in files:
+        cmd += ["-i", f]
+    parts = []
+    for i, st in enumerate(starts):
+        ms = int((st + 0.4) * 1000)
+        parts.append(f"[{i}:a]aresample=44100,aformat=channel_layouts=mono,adelay={ms}|{ms}[a{i}]")
+    ins = "".join(f"[a{i}]" for i in range(len(files)))
+    parts.append(f"{ins}amix=inputs={len(files)}:normalize=0,apad=whole_dur={total},"
+                 f"atrim=0:{total},loudnorm=I=-16:TP=-1.5:LRA=11[v]")
+    cmd += ["-filter_complex", ";".join(parts), "-map", "[v]", "-ar", "44100", out]
+    subprocess.run(cmd, check=True)
+
+
 def main():
     bg = make_bg()
     if "--test" in sys.argv:
         os.makedirs("test", exist_ok=True)
-        for i, s in enumerate(SCENES):
-            render_frame(bg, s, s["dur"] * 0.75).save(f"test/scene{i + 1}.png")
+        for i, sc in enumerate(SCENES):
+            render_frame(bg, sc, sc["dur"] * 0.75).save(f"test/scene{i + 1}.png")
         return
-    os.makedirs("out", exist_ok=True)
+    os.makedirs("out/voice", exist_ok=True)
+    files = []
+    for i, sc in enumerate(SCENES):
+        f = tts(sc.get("say", sc["text"]), f"out/voice/{i}")
+        sc["dur"] = max(sc["dur"], probe(f) + 1.0)
+        files.append(f)
+    starts, acc = [], 0.0
+    for sc in SCENES:
+        starts.append(acc)
+        acc += sc["dur"]
+    print("total duration:", round(acc, 1), "s")
     cmd = ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
            "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-", "-c:v", "libx264",
-           "-pix_fmt", "yuv420p", "-crf", "18", "out/video.mp4"]
+           "-pix_fmt", "yuv420p", "-crf", "18", "out/silent.mp4"]
     p = subprocess.Popen(cmd, stdin=subprocess.PIPE)
-    for s in SCENES:
-        n = int(s["dur"] * FPS)
-        for i in range(n):
-            p.stdin.write(render_frame(bg, s, i / FPS).tobytes())
+    for sc in SCENES:
+        for i in range(int(sc["dur"] * FPS)):
+            p.stdin.write(render_frame(bg, sc, i / FPS).tobytes())
     p.stdin.close()
     p.wait()
+    build_voice(starts, files, round(acc, 2), "out/voice.wav")
+    audio = "out/voice.wav"
+    if MUSIC:
+        make_audio("out/music.wav", starts, acc)
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", audio, "-i", "out/music.wav",
+                        "-filter_complex", "[1:a]volume=0.15[m];[0:a][m]amix=inputs=2:duration=first:normalize=0[o]",
+                        "-map", "[o]", "out/mix.wav"], check=True)
+        audio = "out/mix.wav"
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", "out/silent.mp4", "-i", audio,
+                    "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest", "out/video.mp4"], check=True)
 
 
 if __name__ == "__main__":
